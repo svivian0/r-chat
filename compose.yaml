@@ -1,0 +1,15 @@
+services:
+  coffee:
+    build: .
+    env_file: .env
+    environment:
+      BIND: 0.0.0.0:3000
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - coffee_data:/app/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  coffee_data:
