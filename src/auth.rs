@@ -8,7 +8,8 @@ use argon2::{
 };
 use axum::{
     Json,
-    extract::{Query, State},
+    body::Bytes,
+    extract::{Path, Query, State},
     http::{HeaderMap, header},
     response::{IntoResponse, Redirect, Response},
 };
@@ -24,6 +25,7 @@ pub struct User {
     pub handle: String,
     pub name: String,
     pub is_master: bool,
+    pub has_avatar: bool,
 }
 pub fn random_token() -> String {
     let mut b = [0u8; 32];
@@ -46,7 +48,7 @@ pub fn cookie(headers: &HeaderMap, key: &str) -> Option<String> {
 }
 pub async fn current(s: &AppState, h: &HeaderMap) -> Result<User> {
     let token = cookie(h, "coffee_session").ok_or_else(AppError::unauthorized)?;
-    sqlx::query_as::<_,User>("SELECT u.id,u.handle,u.name,u.is_master FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=? AND s.expires_at>unixepoch()")
+    sqlx::query_as::<_,User>("SELECT u.id,u.handle,u.name,u.is_master,u.avatar_data IS NOT NULL AS has_avatar FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.token_hash=? AND s.expires_at>unixepoch()")
  .bind(digest(&token)).fetch_optional(&s.db).await?.ok_or_else(AppError::unauthorized)
 }
 pub async fn hash_password(password: String) -> std::result::Result<String, String> {
@@ -182,6 +184,36 @@ pub async fn logout(State(s): State<AppState>, h: HeaderMap) -> Result<Response>
 }
 pub async fn me(State(s): State<AppState>, h: HeaderMap) -> Result<Json<User>> {
     Ok(Json(current(&s, &h).await?))
+}
+pub async fn avatar(State(s): State<AppState>, h: HeaderMap, Path(id): Path<i64>) -> Result<Response> {
+    current(&s, &h).await?;
+    let row: Option<(Option<Vec<u8>>, Option<String>)> = sqlx::query_as(
+        "SELECT avatar_data, avatar_mime FROM users WHERE id=?",
+    ).bind(id).fetch_optional(&s.db).await?;
+    let (Some(data), Some(mime)) = row.ok_or_else(AppError::missing)? else {
+        return Err(AppError::missing());
+    };
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-store".into())], data).into_response())
+}
+pub async fn upload_avatar(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Result<Json<serde_json::Value>> {
+    let user = current(&s, &h).await?;
+    if body.is_empty() || body.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad("Escolha uma imagem de até 2 MB."));
+    }
+    let mime = if body.starts_with(b"\x89PNG\r\n\x1a\n") { "image/png" }
+        else if body.starts_with(b"\xff\xd8\xff") && body.ends_with(b"\xff\xd9") { "image/jpeg" }
+        else if body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a") { "image/gif" }
+        else if body.starts_with(b"RIFF") && body.get(8..12) == Some(&b"WEBP"[..]) { "image/webp" }
+        else { return Err(AppError::bad("Use uma imagem PNG, JPEG, GIF ou WebP.")); };
+    sqlx::query("UPDATE users SET avatar_data=?,avatar_mime=? WHERE id=?")
+        .bind(body.as_ref()).bind(mime).bind(user.id).execute(&s.db).await?;
+    Ok(Json(json!({"ok":true})))
+}
+pub async fn delete_avatar(State(s): State<AppState>, h: HeaderMap) -> Result<Json<serde_json::Value>> {
+    let user = current(&s, &h).await?;
+    sqlx::query("UPDATE users SET avatar_data=NULL,avatar_mime=NULL WHERE id=?")
+        .bind(user.id).execute(&s.db).await?;
+    Ok(Json(json!({"ok":true})))
 }
 #[derive(Deserialize)]
 pub struct Profile {

@@ -98,6 +98,8 @@ pub fn router(s: AppState) -> Router {
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/me", get(auth::me).patch(auth::profile))
+        .route("/api/me/avatar", post(auth::upload_avatar).delete(auth::delete_avatar).layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
+        .route("/api/users/{id}/avatar", get(auth::avatar))
         .route("/api/password", post(auth::change_password))
         .route("/auth/google", get(auth::google_start))
         .route("/auth/google/callback", get(auth::google_callback))

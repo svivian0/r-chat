@@ -29,7 +29,7 @@ fn rows_json(rows: Vec<SqliteRow>, fields: &[&str]) -> Value {
                 let mut map = serde_json::Map::new();
                 for field in fields {
                     let value = if let Ok(v) = r.try_get::<Option<i64>, _>(*field) {
-                        v.map(|v| json!(v)).unwrap_or(Value::Null)
+                        v.map(|v| if *field == "has_avatar" { json!(v != 0) } else { json!(v) }).unwrap_or(Value::Null)
                     } else if let Ok(v) = r.try_get::<Option<String>, _>(*field) {
                         v.map(|v| json!(v)).unwrap_or(Value::Null)
                     } else {
@@ -152,8 +152,8 @@ pub async fn delete_shop(State(s): State<AppState>, h: HeaderMap, Path(id): Path
 pub async fn members(State(s): State<AppState>, h: HeaderMap, Path(id): Path<i64>) -> Api {
     let u = auth::current(&s, &h).await?;
     require_member(&s, id, u.id).await?;
-    let rows=sqlx::query("SELECT u.id,u.handle,u.name,m.role FROM users u JOIN memberships m ON m.user_id=u.id WHERE m.shop_id=? ORDER BY m.role,u.handle LIMIT 500").bind(id).fetch_all(&s.db).await?;
-    Ok(Json(rows_json(rows, &["id", "handle", "name", "role"])))
+    let rows=sqlx::query("SELECT u.id,u.handle,u.name,u.avatar_data IS NOT NULL AS has_avatar,m.role FROM users u JOIN memberships m ON m.user_id=u.id WHERE m.shop_id=? ORDER BY m.role,u.handle LIMIT 500").bind(id).fetch_all(&s.db).await?;
+    Ok(Json(rows_json(rows, &["id", "handle", "name", "has_avatar", "role"])))
 }
 #[derive(Deserialize)]
 pub struct RoleInput {
@@ -222,7 +222,7 @@ pub async fn threads(
     Query(page): Query<Page>,
 ) -> Api {
     auth::current(&s, &h).await?;
-    let rows=sqlx::query("SELECT t.*,u.handle,u.name,(SELECT count(*) FROM messages WHERE thread_id=t.id) AS message_count,(SELECT body FROM messages WHERE thread_id=t.id ORDER BY id DESC LIMIT 1) AS preview FROM threads t JOIN users u ON u.id=t.author_id WHERE t.shop_id=? AND t.id<? ORDER BY t.id DESC LIMIT 50").bind(id).bind(page.before.unwrap_or(i64::MAX)).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT t.*,u.handle,u.name,u.avatar_data IS NOT NULL AS has_avatar,(SELECT count(*) FROM messages WHERE thread_id=t.id) AS message_count,(SELECT body FROM messages WHERE thread_id=t.id ORDER BY id DESC LIMIT 1) AS preview FROM threads t JOIN users u ON u.id=t.author_id WHERE t.shop_id=? AND t.id<? ORDER BY t.id DESC LIMIT 50").bind(id).bind(page.before.unwrap_or(i64::MAX)).fetch_all(&s.db).await?;
     Ok(Json(rows_json(
         rows,
         &[
@@ -232,6 +232,7 @@ pub async fn threads(
             "author_id",
             "handle",
             "name",
+            "has_avatar",
             "created_at",
             "message_count",
             "preview",
@@ -279,7 +280,7 @@ pub async fn messages(
 ) -> Api {
     auth::current(&s, &h).await?;
     thread_shop(&s, id).await?;
-    let rows=sqlx::query("SELECT m.*,u.handle,u.name FROM messages m JOIN users u ON u.id=m.author_id WHERE m.thread_id=? AND m.id<? ORDER BY m.id DESC LIMIT 60").bind(id).bind(page.before.unwrap_or(i64::MAX)).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT m.*,u.handle,u.name,u.avatar_data IS NOT NULL AS has_avatar FROM messages m JOIN users u ON u.id=m.author_id WHERE m.thread_id=? AND m.id<? ORDER BY m.id DESC LIMIT 60").bind(id).bind(page.before.unwrap_or(i64::MAX)).fetch_all(&s.db).await?;
     Ok(Json(rows_json(
         rows,
         &[
@@ -290,6 +291,7 @@ pub async fn messages(
             "created_at",
             "handle",
             "name",
+            "has_avatar",
         ],
     )))
 }
@@ -336,8 +338,8 @@ pub async fn delete_message(State(s): State<AppState>, h: HeaderMap, Path(id): P
 }
 pub async fn conversations(State(s): State<AppState>, h: HeaderMap) -> Api {
     let u = auth::current(&s, &h).await?;
-    let rows=sqlx::query("SELECT c.id,u.handle,u.name,(SELECT body FROM direct_messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) AS preview FROM conversations c JOIN users u ON u.id=CASE WHEN c.user_low=? THEN c.user_high ELSE c.user_low END WHERE c.user_low=? OR c.user_high=? ORDER BY coalesce((SELECT created_at FROM direct_messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1),0) DESC,c.id DESC LIMIT 200").bind(u.id).bind(u.id).bind(u.id).fetch_all(&s.db).await?;
-    Ok(Json(rows_json(rows, &["id", "handle", "name", "preview"])))
+    let rows=sqlx::query("SELECT c.id,u.id AS user_id,u.handle,u.name,u.avatar_data IS NOT NULL AS has_avatar,(SELECT body FROM direct_messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) AS preview FROM conversations c JOIN users u ON u.id=CASE WHEN c.user_low=? THEN c.user_high ELSE c.user_low END WHERE c.user_low=? OR c.user_high=? ORDER BY coalesce((SELECT created_at FROM direct_messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1),0) DESC,c.id DESC LIMIT 200").bind(u.id).bind(u.id).bind(u.id).fetch_all(&s.db).await?;
+    Ok(Json(rows_json(rows, &["id", "user_id", "handle", "name", "has_avatar", "preview"])))
 }
 #[derive(Deserialize)]
 pub struct ConversationInput {
@@ -383,10 +385,10 @@ pub async fn direct_messages(
 ) -> Api {
     let u = auth::current(&s, &h).await?;
     participants(&s, id, u.id).await?;
-    let rows=sqlx::query("SELECT m.id,m.author_id,m.body,m.created_at,u.handle,u.name FROM direct_messages m JOIN users u ON u.id=m.author_id WHERE conversation_id=? AND m.id<? ORDER BY m.id DESC LIMIT 60").bind(id).bind(page.before.unwrap_or(i64::MAX)).fetch_all(&s.db).await?;
+    let rows=sqlx::query("SELECT m.id,m.author_id,m.body,m.created_at,u.handle,u.name,u.avatar_data IS NOT NULL AS has_avatar FROM direct_messages m JOIN users u ON u.id=m.author_id WHERE conversation_id=? AND m.id<? ORDER BY m.id DESC LIMIT 60").bind(id).bind(page.before.unwrap_or(i64::MAX)).fetch_all(&s.db).await?;
     Ok(Json(rows_json(
         rows,
-        &["id", "author_id", "body", "created_at", "handle", "name"],
+        &["id", "author_id", "body", "created_at", "handle", "name", "has_avatar"],
     )))
 }
 pub async fn send_direct(

@@ -489,6 +489,43 @@ async fn password_salts_are_unique() {
 }
 
 #[tokio::test]
+async fn profile_photo_upload_visibility_and_removal() {
+    use base64::Engine;
+    let app = App::new().await;
+    let alice = app.register("alice").await;
+    let bob = app.register("bobby").await;
+    let alice_id = app.call("GET", "/api/me", &alice, json!({})).await.1["id"].as_i64().unwrap();
+    let image = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/RZkAAAAASUVORK5CYII=").unwrap();
+    let upload = |cookie: &str, bytes: Vec<u8>| Request::builder()
+        .method("POST").uri("/api/me/avatar")
+        .header(header::COOKIE, cookie)
+        .header("x-requested-with", "coffee")
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(bytes)).unwrap();
+    assert_eq!(app.router.clone().oneshot(upload("", image.clone())).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(app.router.clone().oneshot(upload(&alice, b"<svg></svg>".to_vec())).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let mut large = b"\xff\xd8\xff".to_vec();
+    large.resize(100_000, 0);
+    large.extend_from_slice(b"\xff\xd9");
+    assert_eq!(app.router.clone().oneshot(upload(&alice, large)).await.unwrap().status(), StatusCode::OK);
+    let mut oversized = b"\xff\xd8\xff".to_vec();
+    oversized.resize(2 * 1024 * 1024 + 1, 0);
+    oversized.extend_from_slice(b"\xff\xd9");
+    assert_eq!(app.router.clone().oneshot(upload(&alice, oversized)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(app.router.clone().oneshot(upload(&alice, image.clone())).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.call("GET", "/api/me", &alice, json!({})).await.1["has_avatar"], true);
+    let response = app.router.clone().oneshot(Request::builder().uri(format!("/api/users/{alice_id}/avatar"))
+        .header(header::COOKIE, &bob).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024).await.unwrap().as_ref(), image.as_slice());
+    assert_eq!(app.call("DELETE", "/api/me/avatar", &alice, json!({})).await.0, StatusCode::OK);
+    assert_eq!(app.call("GET", "/api/me", &alice, json!({})).await.1["has_avatar"], false);
+    assert_eq!(app.router.clone().oneshot(Request::builder().uri(format!("/api/users/{alice_id}/avatar"))
+        .header(header::COOKIE, &bob).body(Body::empty()).unwrap()).await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn realtime_stream_filters_private_events_and_revokes_sessions() {
     use futures_util::StreamExt;
     use std::time::Duration;
